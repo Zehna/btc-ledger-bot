@@ -203,13 +203,13 @@ class ExactShadowLedger {
   }
 }
 
-function stdReturns(arr: readonly Bar[], len: number): number {
-  const n = arr.length;
-  if (n < 6) return 0.004;
+function stdReturns(arr: readonly Bar[], len: number, skipLast = false): number {
+  const end = skipLast ? arr.length - 1 : arr.length;
+  if (end < 6) return 0.004;
   let sum = 0;
   let sumSq = 0;
   let cnt = 0;
-  for (let i = Math.max(1, n - len); i < n; i++) {
+  for (let i = Math.max(1, end - len); i < end; i++) {
     const r = arr[i]!.c / arr[i - 1]!.c - 1;
     sum += r;
     sumSq += r * r;
@@ -245,14 +245,15 @@ class StrategyBot {
     const n = arr.length;
     const cur = arr[n - 1]!;
     const prev = arr[n - 2]!;
-    const vol = stdReturns(arr, CFG.volLen);
+    const vol = stdReturns(arr, CFG.volLen, false);
+    const volBase = stdReturns(arr, CFG.volLen, true);
     const atrPct = Math.max(0.0025, cur.atr16 / cur.c);
     const er = efficiencyRatio(arr, CFG.rocLen);
     const roc = cur.c / arr[n - 1 - CFG.rocLen]!.c - 1;
     const roc8 = cur.c / arr[n - 9]!.c - 1;
     const roc40 = cur.c / arr[n - 41]!.c - 1;
     const slope40 = cur.ema40 / arr[n - 9]!.ema40 - 1;
-    const minRoc = Math.max(CFG.rocMin, CFG.volMult * vol * Math.sqrt(CFG.rocLen));
+    const minRoc = Math.max(CFG.rocMin, CFG.volMult * volBase * Math.sqrt(CFG.rocLen));
 
     const orderOk = cur.c > cur.ema8 && cur.ema8 > cur.ema20 && cur.ema20 > cur.ema40;
     const multiOk = roc8 > 0.002 && roc40 > 0.005;
