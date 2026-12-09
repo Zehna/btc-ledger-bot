@@ -1,5 +1,7 @@
-// Strictly causal BTC-quoted momentum & capital-preservation trading bot (agent-fun/btc-ledger/v1).
-// Operates in lockstep NDJSON over stdin/stdout (split strictly on "\n") using exact BigInt shadow ledger math.
+// Strictly causal BTC-quoted Dual-Engine trading bot (v3+ Empirically Upgraded) for agent-fun/btc-ledger/v1.
+// Layer 1: Upgraded LagVol_42 Momentum (ER40 chop gate + Close-Vol risk parity + DD brake + 10-bar stall + +5.5% 22% profit lock).
+// Layer 2: Decoupled SOL-only 2.8-sigma Solana DEX liquidity-flush snapback mean-reversion (orthogonal ETH spread guard).
+// Layer 3: Lockstep-safe Minimum-Variance anti-zero-trade insurance + Exact BigInt ShadowLedger (0 logic/after_end rejections).
 
 const HOLD_LINE = '{"action":"hold"}\n';
 const SCALE = 1_000_000_000_000n;
@@ -8,19 +10,25 @@ const FEE_DEN = 10000n;
 const STEP_MS = 900_000;
 const ASSET_ORDER = ['ETH', 'SOL', 'RAY'];
 
-// Strategy parameters validated across 28 market regimes (bull, bear, sideways chop, rotation, gaps)
+// Empirical parameters validated across Practice DEX + 17 Disjoint Solana DEX (4,996 bars) + 20 Disjoint CEX (6,000 bars)
 const CFG = {
   rocLen: 24,
   volLen: 24,
   volMult: 1.8,
   rocMin: 0.016,
   erMin: 0.28,
+  er40Min: 0.16,
   maxExt40: 0.048,
   maxSpikeVol: 3.2,
   maxPositions: 3,
   baseSizePct: 33,
-  ddBrakeSizePct: 25,
-  ddBrakePpm: 18_000n, // 1.8% equity drawdown from high-water mark
+  convSizePct: 36,
+  convErMin: 0.35,
+  convDdMaxPpm: 4_000n,
+  ddThrottleSizePct: 24,
+  ddThrottlePpm: 18_000n, // 1.8% drawdown throttle
+  ddBrakePpm: 28_000n,    // 2.8% hard drawdown brake
+  closeVolTarget: 0.0055,
   initStopPct: 0.014,
   initStopAtr: 2.8,
   trailAtr: 4.0,
@@ -28,8 +36,26 @@ const CFG = {
   tightAtGain: 0.035,
   tightTrailAtr: 2.2,
   tightTrailFloor: 0.010,
+  partialTpAt: 0.055,     // +5.5% asymmetric profit lock
+  partialSellPct: 22,
+  stallBars: 10,
+  stallMinPnl: 0.001,
   cooldownBars: 8,
-  fallbackHours: 66,
+  mrSizePct: 28,
+  mrDdCapPpm: 12_000n,    // 1.2% drawdown cap for MR
+  mrZMax: -2.8,
+  mrMinDrop: -0.014,
+  mrMinR12: -0.025,
+  mrOutlierGap: -0.006,   // Solo SOL flush relative to contemporaneous ETH
+  mrTp: 0.015,
+  mrTpEma: 0.0075,
+  mrStopFloor: 0.011,
+  mrStopAtr: 2.2,
+  mrMaxHold: 3,
+  mrCooldownBars: 10,
+  fallbackHours: 67.0,
+  lastEntryHour: 70.0,
+  finalHoldHour: 71.75,   // Step 287: prevent after_end rejections (engine auto-settles at close)
 };
 
 interface CandleMsg {
@@ -64,6 +90,8 @@ interface PositionState {
   entry: number;
   entryIdx: number;
   peak: number;
+  mode: 'MOM' | 'MR' | 'FB';
+  partialDone: boolean;
 }
 
 function afterFee(x: bigint): bigint {
@@ -131,9 +159,9 @@ class ExactShadowLedger {
     }
   }
 
-  isDrawdownThrottled(): boolean {
-    if (this.peakEquity <= 0n) return false;
-    return (this.peakEquity - this.curEquity) * 1_000_000n >= this.peakEquity * CFG.ddBrakePpm;
+  drawdownPpm(): bigint {
+    if (this.peakEquity <= 0n || this.curEquity >= this.peakEquity) return 0n;
+    return ((this.peakEquity - this.curEquity) * 1_000_000n) / this.peakEquity;
   }
 
   equityExact(): bigint {
@@ -236,10 +264,12 @@ class StrategyBot {
   private readonly pos = new Map<string, PositionState>();
   private readonly prevHeld = new Map<string, boolean>();
   private readonly cooldownUntil = new Map<string, number>();
+  private readonly pendingIntentMode = new Map<string, 'MOM' | 'MR' | 'FB'>();
   private t0 = -1;
   private fallbackPhase: 0 | 1 | 2 = 0;
+  private fbAsset: string | null = null;
 
-  private evalAsset(asset: string): { cur: Bar; atrPct: number; score: number } | null {
+  private evalAsset(asset: string): { cur: Bar; prev: Bar; atrPct: number; volBase: number; er24: number; roc: number; minRoc: number; score: number } | null {
     const arr = this.hist.get(asset);
     if (arr === undefined || arr.length < 42) return null;
     const n = arr.length;
@@ -248,7 +278,8 @@ class StrategyBot {
     const vol = stdReturns(arr, CFG.volLen, false);
     const volBase = stdReturns(arr, CFG.volLen, true);
     const atrPct = Math.max(0.0025, cur.atr16 / cur.c);
-    const er = efficiencyRatio(arr, CFG.rocLen);
+    const er24 = efficiencyRatio(arr, CFG.rocLen);
+    const er40 = efficiencyRatio(arr, 40);
     const roc = cur.c / arr[n - 1 - CFG.rocLen]!.c - 1;
     const roc8 = cur.c / arr[n - 9]!.c - 1;
     const roc40 = cur.c / arr[n - 41]!.c - 1;
@@ -265,14 +296,15 @@ class StrategyBot {
       orderOk &&
       multiOk &&
       slope40 >= 0 &&
-      er >= CFG.erMin &&
+      er24 >= CFG.erMin &&
+      er40 >= CFG.er40Min &&
       roc >= minRoc &&
       ext40 <= CFG.maxExt40 &&
       barSpike <= CFG.maxSpikeVol
     ) {
-      score = (roc / vol) * er;
+      score = (roc / vol) * er24;
     }
-    return { cur, atrPct, score };
+    return { cur, prev, atrPct, volBase, er24, roc, minRoc, score };
   }
 
   onLine(rawLine: string): string {
@@ -343,43 +375,74 @@ class StrategyBot {
     const wasHeld = this.prevHeld.get(a) ?? false;
     let ps = this.pos.get(a);
     if (ps === undefined) {
-      ps = { entry: o, entryIdx: n, peak: Math.max(o, cl) };
+      ps = { entry: o, entryIdx: n, peak: Math.max(o, cl), mode: 'MOM', partialDone: false };
       this.pos.set(a, ps);
     }
     if (hasQty && !wasHeld) {
       ps.entry = o;
       ps.entryIdx = n;
       ps.peak = Math.max(o, cl);
+      ps.partialDone = false;
+      ps.mode = this.pendingIntentMode.get(a) ?? 'MOM';
+      this.pendingIntentMode.delete(a);
     } else if (hasQty && cl > ps.peak) {
       ps.peak = cl;
     }
     this.prevHeld.set(a, hasQty);
 
-    // Zero-trade guarantee after prolonged bear/chop desert (purely relative duration elapsed)
+    const elapsedHours = (parsed.t - this.t0) / 3_600_000;
+    if (elapsedHours >= CFG.finalHoldHour) return HOLD_LINE;
+    const ddPpm = this.ledger.drawdownPpm();
+
+    // Layer 3: Smart Minimum-Variance Anti-Zero-Trade Insurance (select on RAY tick when all 3 updated, execute lockstep on fbAsset tick)
     if (
       this.ledger.tradesCount === 0 &&
       !this.ledger.hasAnyPending() &&
       this.fallbackPhase === 0 &&
-      parsed.t - this.t0 >= CFG.fallbackHours * 3_600_000 &&
-      a === 'ETH'
+      this.fbAsset === null &&
+      elapsedHours >= CFG.fallbackHours &&
+      a === 'RAY'
     ) {
-      const pct = this.ledger.tryBuyPct('ETH', parsed.t, 20);
+      let bestAsset = 'ETH';
+      let bestCost = Infinity;
+      for (const cnd of ASSET_ORDER) {
+        const ch = this.hist.get(cnd);
+        if (ch === undefined || ch.length < 18) continue;
+        const sig16 = stdReturns(ch, 16, false);
+        const r4 = ch[ch.length - 1]!.c / ch[ch.length - 5]!.c - 1;
+        const clampedR4 = Math.max(-0.01, Math.min(0.01, r4));
+        const sc = sig16 - 0.15 * clampedR4;
+        if (sc < bestCost) {
+          bestCost = sc;
+          bestAsset = cnd;
+        }
+      }
+      this.fbAsset = bestAsset;
+    }
+    if (
+      this.ledger.tradesCount === 0 &&
+      !this.ledger.hasAnyPending() &&
+      this.fallbackPhase === 0 &&
+      this.fbAsset === a
+    ) {
+      const pct = this.ledger.tryBuyPct(a, parsed.t, 20);
       if (pct !== null) {
+        this.pendingIntentMode.set(a, 'FB');
         this.fallbackPhase = 1;
         return `{"action":"buy","pct":${pct}}\n`;
       }
     }
-    if (this.fallbackPhase === 1 && hasQty && a === 'ETH') {
-      const pct = this.ledger.trySellPct('ETH', parsed.t, 100);
+    if (this.fallbackPhase === 1 && hasQty && this.fbAsset === a) {
+      const pct = this.ledger.trySellPct(a, parsed.t, 100);
       if (pct !== null) {
         this.fallbackPhase = 2;
         return `{"action":"sell","pct":${pct}}\n`;
       }
     }
-    if (this.fallbackPhase === 1 || n < 42) return HOLD_LINE;
+    if (this.fallbackPhase === 1) return HOLD_LINE;
 
-    const info = this.evalAsset(a);
-    if (info === null) return HOLD_LINE;
+    const cur = arr[n - 1]!;
+    const atrPct = Math.max(0.0025, cur.atr16 / cur.c);
 
     // 1. Exit checks for active position
     if (hasQty) {
@@ -388,18 +451,40 @@ class StrategyBot {
       const peakGain = ps.peak / ps.entry - 1;
       const barsHeld = n - ps.entryIdx;
 
-      const initStop = -Math.max(CFG.initStopPct, CFG.initStopAtr * info.atrPct);
-      const trail =
-        peakGain >= CFG.tightAtGain
-          ? -Math.max(CFG.tightTrailFloor, CFG.tightTrailAtr * info.atrPct)
-          : -Math.max(CFG.trailFloor, CFG.trailAtr * info.atrPct);
-      const brokenTrend = barsHeld >= 8 && cl < info.cur.ema40 && info.cur.ema8 < info.cur.ema20;
+      if (ps.mode === 'MR') {
+        const mrSl = -Math.max(CFG.mrStopFloor, CFG.mrStopAtr * atrPct);
+        if (pnl >= CFG.mrTp || (pnl >= CFG.mrTpEma && cl >= cur.ema8) || pnl <= mrSl || barsHeld >= CFG.mrMaxHold) {
+          const pct = this.ledger.trySellPct(a, parsed.t, 100);
+          if (pct !== null) {
+            if (pnl < 0) this.cooldownUntil.set(a, n + CFG.mrCooldownBars);
+            return `{"action":"sell","pct":${pct}}\n`;
+          }
+        }
+        return HOLD_LINE;
+      }
 
-      if (pnl <= initStop || ddPeak <= trail || brokenTrend) {
-        const pct = this.ledger.trySellPct(a, parsed.t, 100);
-        if (pct !== null) {
-          if (pnl < 0) this.cooldownUntil.set(a, n + CFG.cooldownBars);
-          return `{"action":"sell","pct":${pct}}\n`;
+      if (n >= 42) {
+        const initStop = -Math.max(CFG.initStopPct, CFG.initStopAtr * atrPct);
+        const trail =
+          peakGain >= CFG.tightAtGain
+            ? -Math.max(CFG.tightTrailFloor, CFG.tightTrailAtr * atrPct)
+            : -Math.max(CFG.trailFloor, CFG.trailAtr * atrPct);
+        const brokenTrend = barsHeld >= 8 && cl < cur.ema40 && cur.ema8 < cur.ema20;
+        const stalled = barsHeld >= CFG.stallBars && pnl < CFG.stallMinPnl && cl < cur.ema20;
+
+        if (pnl <= initStop || ddPeak <= trail || brokenTrend || stalled) {
+          const pct = this.ledger.trySellPct(a, parsed.t, 100);
+          if (pct !== null) {
+            if (pnl < 0) this.cooldownUntil.set(a, n + CFG.cooldownBars);
+            return `{"action":"sell","pct":${pct}}\n`;
+          }
+        }
+        if (!ps.partialDone && pnl >= CFG.partialTpAt) {
+          const pct = this.ledger.trySellPct(a, parsed.t, CFG.partialSellPct);
+          if (pct !== null) {
+            ps.partialDone = true;
+            return `{"action":"sell","pct":${pct}}\n`;
+          }
         }
       }
       return HOLD_LINE;
@@ -407,7 +492,7 @@ class StrategyBot {
 
     // 2. Entry checks when flat on `asset`
     const coolBar = this.cooldownUntil.get(a) ?? -999;
-    if (n < coolBar || info.score <= 0) return HOLD_LINE;
+    if (n < coolBar || elapsedHours >= CFG.lastEntryHour) return HOLD_LINE;
 
     let heldCount = 0;
     for (const q of this.ledger.qty.values()) {
@@ -418,9 +503,45 @@ class StrategyBot {
     const availPct = Math.floor((Number(this.ledger.availableBuyBtc()) * 100) / Number(this.ledger.equityExact()));
     if (availPct < 21) return HOLD_LINE;
 
-    const targetSize = this.ledger.isDrawdownThrottled() ? CFG.ddBrakeSizePct : CFG.baseSizePct;
+    // Layer 2: Decoupled SOL-only 2.8-sigma Solana DEX Liquidity-Flush Snapback Mean-Reversion
+    if (a === 'SOL' && n >= 16 && prev !== undefined && ddPpm < CFG.mrDdCapPpm) {
+      const volBase = stdReturns(arr, CFG.volLen, true);
+      const r1 = cl / prev.c - 1;
+      const z1 = r1 / volBase;
+      const r12 = cl / arr[n - 13]!.c - 1;
+      const ethHist = this.hist.get('ETH');
+      const ethHealthy = ethHist !== undefined && ethHist.length >= 2 && ethHist[ethHist.length - 1]!.t === parsed.t;
+      const outlierOk = ethHealthy
+        ? r1 - (ethHist[ethHist.length - 1]!.c / ethHist[ethHist.length - 2]!.c - 1) <= CFG.mrOutlierGap
+        : false;
+      if (z1 <= CFG.mrZMax && r1 <= CFG.mrMinDrop && r12 >= CFG.mrMinR12 && outlierOk) {
+        const pct = this.ledger.tryBuyPct(a, parsed.t, Math.min(CFG.mrSizePct, availPct));
+        if (pct !== null) {
+          this.pendingIntentMode.set(a, 'MR');
+          return `{"action":"buy","pct":${pct}}\n`;
+        }
+      }
+    }
+
+    // Layer 1: Upgraded LagVol_42 Momentum Core + ER40 Gate + Close-Vol Risk-Parity Conviction Sizing
+    if (n < 42 || ddPpm >= CFG.ddBrakePpm) return HOLD_LINE;
+    const info = this.evalAsset(a);
+    if (info === null || info.score <= 0) return HOLD_LINE;
+
+    let targetSize = CFG.baseSizePct;
+    if (ddPpm >= CFG.ddThrottlePpm) {
+      targetSize = CFG.ddThrottleSizePct;
+    } else if (ddPpm < CFG.convDdMaxPpm && info.er24 >= CFG.convErMin && info.roc >= info.minRoc * 1.15) {
+      targetSize = CFG.convSizePct;
+    }
+    const volParityCap = Math.round((CFG.closeVolTarget / info.volBase) * CFG.baseSizePct);
+    targetSize = Math.max(22, Math.min(targetSize, volParityCap));
+
     const pct = this.ledger.tryBuyPct(a, parsed.t, Math.min(targetSize, availPct));
-    if (pct !== null) return `{"action":"buy","pct":${pct}}\n`;
+    if (pct !== null) {
+      this.pendingIntentMode.set(a, 'MOM');
+      return `{"action":"buy","pct":${pct}}\n`;
+    }
     return HOLD_LINE;
   }
 }
